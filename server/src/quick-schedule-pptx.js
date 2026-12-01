@@ -352,17 +352,35 @@ export async function buildSchedulePptx(schedule) {
           fill: { color: stripHash(ms.color) }, line: { type: "none" },
           shadow: SHADOW_NODE,
         });
-        // 日期行（月/日）：名称上面一行（紧凑排布，不重叠）
+        // 日期 + 名称：合并为一个文本框两行显示，行距对齐网页端紧凑视觉
         const [, dM, dD] = String(ms.date || "").split("-");
-        const dateSeq = B.addText(dM && dD ? `${Number(dM)}/${Number(dD)}` : "", {
-          x: mx - 0.55, y: centerY + size / 2 + 0.01, w: 1.1, h: 0.11,
-          fontSize: 6.5, color: stripHash(ms.text_color || "000000"), align: "center",
-        });
-        const txtSeq = B.addText(ms.title || "", {
-          x: mx - 0.55, y: centerY + size / 2 + 0.12, w: 1.1, h: 0.2,
-          fontSize: 7.5, color: stripHash(ms.text_color || "000000"), align: "center",
-        });
-        B.addGroup([symSeq, dateSeq, txtSeq]);
+        const dateStr = dM && dD ? `${Number(dM)}/${Number(dD)}` : "";
+        const txtSeq = B.addText(
+          [
+            {
+              text: dateStr,
+              options: {
+                fontSize: 6.5,
+                color: stripHash(ms.text_color || "000000"),
+                breakLine: true,
+                lineSpacing: 7, // ≈ 网页端 0.55rem × 1.05 行高
+              },
+            },
+            {
+              text: ms.title || "",
+              options: {
+                fontSize: 7.5,
+                color: stripHash(ms.text_color || "000000"),
+                lineSpacing: 8.5, // ≈ 网页端 0.6rem × 1.1 行高
+              },
+            },
+          ],
+          {
+            x: mx - 0.55, y: centerY + size / 2 + 0.01, w: 1.1, h: 0.32,
+            align: "center", margin: 0, valign: "top",
+          }
+        );
+        B.addGroup([symSeq, txtSeq]);
       }
     });
 
