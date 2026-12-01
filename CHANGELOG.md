@@ -2,6 +2,12 @@
 
 > 每次代码迭代的变更记录，字段：修改模块 / 新增功能 / 缺陷修复 / 接口调整 / 参数变动。
 
+## 2026-12-01 — 【快速排期】PPT 导出全局微软雅黑 + 关键节点字体加粗
+- 模块：`server/src/quick-schedule-pptx.js`
+- 新增：导出 PPT 全局字体设为**微软雅黑**——`pptx.theme` 设置 latin 字体，并在 zip 后处理阶段补写 theme 的 `ea/cs`（东亚/复杂文）字体（pptxgenjs 只写 latin，ea 为空时中文会回退默认宋体）。
+- 新增：关键节点（日期 + 名称）文字**加粗**（b=1，两行 runs 均加粗）。
+- 验证：theme1.xml 中 latin/ea/cs 均为 Microsoft YaHei；节点文本两行均带 b=1；连续两次构建数值无污染；PowerPoint COM 打开 OPEN_OK；forge 重启 online（200）。
+
 ## 2026-12-01 — 【快速排期】缺陷修复：导出 PPT 每次都提示「内容有问题，需要修复」
 - 模块：`server/src/quick-schedule-pptx.js`
 - 根因：**pptxgenjs 生成 XML 时会原地修改传入的 shadow 选项对象**（blur/offset ×12700、opacity ×100000），而 `SHADOW_CARD`/`SHADOW_NODE` 是模块级共享常量——forge 进程常驻，同一进程第二次导出起阴影数值被连乘成天文数字（如 `blurRad="1.98e+21"`），超出 OOXML 数值范围 → PowerPoint 判定文件损坏要求修复（第一次导出正常，之后每次必坏）。

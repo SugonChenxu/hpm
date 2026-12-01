@@ -191,18 +191,30 @@ function applyGroups(xml, groups) {
   return prefix + out.join("") + suffix;
 }
 
-async function groupShapes(buf, slidesMeta) {
-  const hasGroups = slidesMeta.some((g) => g.length > 0);
-  if (!hasGroups) return buf;
+async function postProcess(buf, slidesMeta) {
   const JSZip = (await import("jszip")).default;
   const zip = await JSZip.loadAsync(buf);
-  for (let i = 0; i < slidesMeta.length; i++) {
-    const groups = slidesMeta[i];
-    if (!groups || groups.length === 0) continue;
-    const path = `ppt/slides/slide${i + 1}.xml`;
-    let xml = await zip.file(path).async("string");
-    xml = applyGroups(xml, groups);
-    zip.file(path, xml);
+
+  // 全局字体：pptxgenjs theme 只写 latin，ea/cs（中文）为空 → 补微软雅黑，否则中文回退默认宋体
+  const themePath = "ppt/theme/theme1.xml";
+  if (zip.file(themePath)) {
+    let theme = await zip.file(themePath).async("string");
+    theme = theme
+      .replaceAll('<a:ea typeface=""/>', '<a:ea typeface="Microsoft YaHei"/>')
+      .replaceAll('<a:cs typeface=""/>', '<a:cs typeface="Microsoft YaHei"/>');
+    zip.file(themePath, theme);
+  }
+
+  const hasGroups = slidesMeta.some((g) => g.length > 0);
+  if (hasGroups) {
+    for (let i = 0; i < slidesMeta.length; i++) {
+      const groups = slidesMeta[i];
+      if (!groups || groups.length === 0) continue;
+      const path = `ppt/slides/slide${i + 1}.xml`;
+      let xml = await zip.file(path).async("string");
+      xml = applyGroups(xml, groups);
+      zip.file(path, xml);
+    }
   }
   return zip.generateAsync({ type: "nodebuffer" });
 }
@@ -214,6 +226,8 @@ export async function buildSchedulePptx(schedule) {
   pptx.author = "Forge";
   pptx.subject = "快速排期";
   pptx.title = schedule.title || "快速排期";
+  // 全局字体：微软雅黑
+  pptx.theme = { headFontFace: "Microsoft YaHei", bodyFontFace: "Microsoft YaHei" };
 
   const start = schedule.start_date;
   const end = schedule.end_date;
@@ -356,16 +370,18 @@ export async function buildSchedulePptx(schedule) {
           fill: { color: stripHash(ms.color) }, line: { type: "none" },
           shadow: SHADOW_NODE(),
         });
-        // 日期 + 名称：合并为一个文本框两行显示，行距对齐网页端紧凑视觉
+        // 日期 + 名称：合并为一个文本框两行显示，行距对齐网页端紧凑视觉；节点文字加粗
         const [, dM, dD] = String(ms.date || "").split("-");
         const dateStr = dM && dD ? `${Number(dM)}/${Number(dD)}` : "";
+        const msColor = stripHash(ms.text_color || "000000");
         const txtSeq = B.addText(
           [
             {
               text: dateStr,
               options: {
                 fontSize: 6.5,
-                color: stripHash(ms.text_color || "000000"),
+                bold: true,
+                color: msColor,
                 breakLine: true,
                 lineSpacing: 7, // ≈ 网页端 0.55rem × 1.05 行高
               },
@@ -374,7 +390,8 @@ export async function buildSchedulePptx(schedule) {
               text: ms.title || "",
               options: {
                 fontSize: 7.5,
-                color: stripHash(ms.text_color || "000000"),
+                bold: true,
+                color: msColor,
                 lineSpacing: 8.5, // ≈ 网页端 0.6rem × 1.1 行高
               },
             },
@@ -412,5 +429,5 @@ export async function buildSchedulePptx(schedule) {
   }
 
   const buf = await pptx.write({ outputType: "nodebuffer" });
-  return groupShapes(buf, slidesMeta);
+  return postProcess(buf, slidesMeta);
 }
