@@ -46,8 +46,12 @@ const SYMBOL_SHAPE = {
 
 // 阴影预设（PPT 原生 outerShdw）
 // 进度条按需求纯色输出（无阴影）；卡片、关键节点保留黑色阴影更立体
-const SHADOW_CARD = { type: "outer", color: "000000", opacity: 0.16, blur: 6, offset: 3, angle: 90 };
-const SHADOW_NODE = { type: "outer", color: "000000", opacity: 0.32, blur: 2.5, offset: 1.2, angle: 90 };
+// ⚠️ pptxgenjs 会在生成 XML 时原地修改传入的 shadow 对象（blur/offset ×12700、opacity ×100000），
+// 共享常量会导致同一进程第二次导出起数值被连乘成天文数字 → PowerPoint 要求修复。
+// 因此必须用工厂函数每次返回新对象。
+const makeShadow = (opacity, blur, offset) => ({ type: "outer", color: "000000", opacity, blur, offset, angle: 90 });
+const SHADOW_CARD = () => makeShadow(0.16, 6, 3);
+const SHADOW_NODE = () => makeShadow(0.32, 2.5, 1.2);
 
 function buildQuarters(startDate, endDate) {
   const quarters = [];
@@ -248,7 +252,7 @@ export async function buildSchedulePptx(schedule) {
       x: 0.32, y: 0.12, w: 12.69, h: 7.26, rectRadius: 0.14,
       fill: { color: "FFFFFF", transparency: 88 },
       line: { color: "94A3B8", width: 1 },
-      shadow: SHADOW_CARD,
+      shadow: SHADOW_CARD(),
     });
 
     // 标题 + 日期范围
@@ -350,7 +354,7 @@ export async function buildSchedulePptx(schedule) {
         const symSeq = B.addShape(shape, {
           x: mx - size / 2, y: centerY - size / 2, w: size, h: size,
           fill: { color: stripHash(ms.color) }, line: { type: "none" },
-          shadow: SHADOW_NODE,
+          shadow: SHADOW_NODE(),
         });
         // 日期 + 名称：合并为一个文本框两行显示，行距对齐网页端紧凑视觉
         const [, dM, dD] = String(ms.date || "").split("-");

@@ -2,6 +2,13 @@
 
 > 每次代码迭代的变更记录，字段：修改模块 / 新增功能 / 缺陷修复 / 接口调整 / 参数变动。
 
+## 2026-12-01 — 【快速排期】缺陷修复：导出 PPT 每次都提示「内容有问题，需要修复」
+- 模块：`server/src/quick-schedule-pptx.js`
+- 根因：**pptxgenjs 生成 XML 时会原地修改传入的 shadow 选项对象**（blur/offset ×12700、opacity ×100000），而 `SHADOW_CARD`/`SHADOW_NODE` 是模块级共享常量——forge 进程常驻，同一进程第二次导出起阴影数值被连乘成天文数字（如 `blurRad="1.98e+21"`），超出 OOXML 数值范围 → PowerPoint 判定文件损坏要求修复（第一次导出正常，之后每次必坏）。
+- 修复：共享常量改为工厂函数 `SHADOW_CARD()`/`SHADOW_NODE()`，每次调用返回新对象。
+- 定位过程：PowerPoint COM 实测复现（对照组纯 pptxgenjs 输出可正常打开）→ 排除成组后处理 → 内容特性逐项排查 → XML diff 发现 effectLst 科学计数法 → 连续构建时数值逐次膨胀锁定共享对象被污染。
+- 验证：同一进程连续 5 次导出，全部数值正常（无科学计数法/超大整数）；PowerPoint COM 打开第 1/3/5 份均 OPEN_OK（2 slides）。
+
 ## 2026-12-01 — 【快速排期】PPT 关键节点日期与名称合并单文本框
 - 模块：`server/src/quick-schedule-pptx.js`、`docs/modules/11-快速排期模块-PRD.md`
 - 调整：PPT 导出的关键节点文字由「日期、名称两个独立文本框」合并为**同一个文本框两行显示**（多行文本 runs + breakLine），行距显式指定（日期 7pt / 名称 8.5pt），视觉间距与网页端一致；节点组元素 3→2（符号 + 文本框）。
