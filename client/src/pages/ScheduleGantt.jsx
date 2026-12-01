@@ -17,7 +17,7 @@ import api from "../api/client";
 export const ROW_HEIGHT = 64;
 export const HEADER_HEIGHT = 72;
 export const LABEL_WIDTH = 160;
-export const MIN_SCHEDULE_MONTHS = 6;
+export const MIN_SCHEDULE_MONTHS = 1; // 时间轴最小跨度：1 个月（不足则按月补齐）
 export const MIN_MONTH_WIDTH = 24; // 月份过多时兜底最小宽度（避免标签完全挤压）
 
 const SYMBOLS = [
@@ -876,6 +876,7 @@ function EditBarDialog({ open, bar, defaultStart, defaultEnd, onClose, onSave, o
   const [color, setColor] = useState("#1565C0");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const [days, setDays] = useState(""); // 工期天数：与起止日期双向联动
   const [style, setStyle] = useState("bar");
   const [shadow, setShadow] = useState("white");
 
@@ -899,6 +900,23 @@ function EditBarDialog({ open, bar, defaultStart, defaultEnd, onClose, onSave, o
     }
   }, [open, bar, defaultStart, defaultEnd]);
 
+  // 起止日期变化时，同步天数显示（结束-开始+1）
+  useEffect(() => {
+    if (open && start && end && dayjs(end).diff(dayjs(start), "day") >= 0) {
+      setDays(String(dayjs(end).diff(dayjs(start), "day") + 1));
+    }
+  }, [open, start, end]);
+
+  // 输入天数 → 由开始日期快速推算结束日期
+  const handleDaysChange = (e) => {
+    const v = e.target.value;
+    setDays(v);
+    const n = parseInt(v, 10);
+    if (Number.isFinite(n) && n > 0 && start) {
+      setEnd(fmt(dayjs(start).add(n - 1, "day")));
+    }
+  };
+
   const handleSave = () => {
     if (!start || !end || start > end) {
       alert("请检查起止日期");
@@ -912,10 +930,22 @@ function EditBarDialog({ open, bar, defaultStart, defaultEnd, onClose, onSave, o
       <DialogTitle>{isEdit ? "编辑进度条" : "新增进度条"}</DialogTitle>
       <DialogContent>
         <TextField fullWidth size="small" label="名称" value={title} onChange={(e) => setTitle(e.target.value)} sx={{ mt: 1, mb: 2 }} />
-        <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
-          <TextField size="small" type="date" label="开始" InputLabelProps={{ shrink: true }} value={start} onChange={(e) => setStart(e.target.value)} />
-          <TextField size="small" type="date" label="结束" InputLabelProps={{ shrink: true }} value={end} onChange={(e) => setEnd(e.target.value)} />
+        <Stack direction="row" spacing={1} sx={{ mb: 0.5 }}>
+          <TextField size="small" type="date" label="开始" InputLabelProps={{ shrink: true }} value={start} onChange={(e) => setStart(e.target.value)} sx={{ flex: 1, minWidth: 0 }} />
+          <TextField size="small" type="date" label="结束" InputLabelProps={{ shrink: true }} value={end} onChange={(e) => setEnd(e.target.value)} sx={{ flex: 1, minWidth: 0 }} />
+          <TextField
+            size="small"
+            type="number"
+            label="天数"
+            inputProps={{ min: 1 }}
+            value={days}
+            onChange={handleDaysChange}
+            sx={{ width: 96, flexShrink: 0 }}
+          />
         </Stack>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 2 }}>
+          填「开始 + 天数」自动推算结束日期；改起止日期后天数同步刷新
+        </Typography>
         {isEdit && (
           <FormControl fullWidth size="small" sx={{ mb: 2 }}>
             <InputLabel>样式</InputLabel>
