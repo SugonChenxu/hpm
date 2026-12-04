@@ -10,25 +10,55 @@
 
 import db from "./db.js";
 import PLMAdapter from "./adapters/plm.js";
+import { ensureSession } from "./plm/plmAuth.js";
 
 /** 读取当前用户的 PLM 连接配置 */
 export function getConnection(ownerId) {
   return db
     .prepare(
-      "SELECT id, server_url, cookie, project_links, last_sync_at, last_sync_status FROM plm_connection WHERE owner_id = ? LIMIT 1"
+      `SELECT id, server_url, cookie, project_links, last_sync_at, last_sync_status,
+              sso_username, auto_login, auth_status, auth_message, auth_checked_at,
+              cookie_updated_at,
+              CASE WHEN sso_password_enc != '' THEN 1 ELSE 0 END AS has_password
+         FROM plm_connection WHERE owner_id = ? LIMIT 1`
     )
     .get(ownerId);
 }
 
-/** 构造当前用户的适配器；未配置 Cookie 时抛出 auth_failed */
+/**
+ * 构造当前用户的适配器。
+ * 会先确保登录态可用（Cookie 失效时用保存的账号密码自动重登），
+ * 因此是异步的 —— 调用方一律用 await。
+ */
+export async function getAdapterAsync(ownerId) {
+  const { cookie, conn } = await ensureSession(ownerId);
+  return new PLMAdapter({ ...conn, cookie });
+}
+
+/** 兼容旧调用：同步版不再推荐（不带自动重登） */
 export function getAdapter(ownerId) {
   const conn = getConnection(ownerId);
   if (!conn || !conn.cookie) {
-    const e = new Error("未配置 PLM Cookie，请在库存管理页面填写");
+    const e = new Error("PLM 未登录，请在库存管理页设置自动登录");
     e.code = "auth_failed";
     throw e;
   }
   return new PLMAdapter(conn);
+}
+
+/**
+ * 带自动重试的执行器：PLM 侧偶发 401（会话被踢/刚过期）时，
+ * 强制重登一次再试，避免用户看到莫名其妙的失败。
+ */
+export async function withAutoAuth(ownerId, fn) {
+  const adapter = await getAdapterAsync(ownerId);
+  try {
+    return await fn(adapter);
+  } catch (e) {
+    if (e.code !== "auth_failed") throw e;
+    const { cookie, conn } = await ensureSession(ownerId, { force: true });
+    return fn(new PLMAdapter({ ...conn, cookie }));
+  }
 }
 
 function normalizeName(s) {
@@ -97,7 +127,7 @@ export async function resolvePlmOid(ownerId, forgeProjectId) {
     e.code = "forbidden";
     throw e;
   }
-  const adapter = getAdapter(ownerId);
+  const adapter = await getAdapterAsync(ownerId);
   const plmProjects = await fetchAllPlmProjects(adapter, ownerId);
   const fn = normalizeName(forge.name);
   let match = plmProjects.find(
@@ -129,7 +159,7 @@ export async function resolvePlmOid(ownerId, forgeProjectId) {
 export function plmError(e, fallback) {
   switch (e.code) {
     case "auth_failed":
-      return { status: 401, message: "PLM 鉴权失败，请在库存管理页面填写有效的 Cookie" };
+      return { status: 401, message: e.message || "PLM 登录态已失效，请在库存管理页重新登录" };
     case "no_match":
       return { status: 422, message: e.message };
     case "forbidden":

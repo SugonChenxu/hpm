@@ -2,8 +2,13 @@
  * PLM 库存管理路由
  *
  * 端点：
- *   GET  /plm/connection   — 读取 PLM 连接配置（当前用户）
+ *   GET  /plm/connection   — 读取 PLM 连接配置（当前用户，含登录态）
  *   PUT  /plm/connection   — 更新 PLM 连接配置（server_url + cookie + project_links）
+ *   GET  /plm/auth/status  — 登录态（是否已配账号 / Cookie 是否有效）
+ *   POST /plm/auth/login   — 账号密码自动登录 { username, password, remember }
+ *   POST /plm/auth/refresh — 用已存密码重新登录（无需再输密码）
+ *   POST /plm/auth/browser — 兜底：打开浏览器人工登录并自动抓 Cookie
+ *   POST /plm/auth/forget  — 清除保存的密码
  *   GET  /plm/projects     — 获取 PLM 项目列表（用于关联项目）
  *   GET  /plm/link         — 读取某 Forge 项目的关联（无则尝试自动关联）
  *   POST /plm/sync         — 同步某项目的 PLM 库存到本地
@@ -11,15 +16,33 @@
  */
 
 import { Router } from "express";
+import path from "path";
+import { spawn } from "child_process";
+import { fileURLToPath } from "url";
 import db from "../db.js";
 import {
   getConnection,
-  getAdapter,
+  getAdapterAsync,
   getLink,
   saveLink,
   resolvePlmOid,
   plmError,
 } from "../plm-resolve.js";
+
+import {
+  ensureSession,
+  loginWithPassword,
+  probeCookie,
+  saveCookie,
+  markAuth,
+  readConn,
+  storedPassword,
+  encryptPassword,
+  clearCredentials,
+} from "../plm/plmAuth.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BROWSER_LOGIN_SCRIPT = path.resolve(__dirname, "../../scripts/plm-browser-login.js");
 
 const router = Router();
 
@@ -87,11 +110,138 @@ router.put("/plm/connection", (req, res) => {
 });
 
 // ═══════════════════════════════════════════════
+// 登录态：GET /plm/auth/status
+// ═══════════════════════════════════════════════
+const statusCache = new Map(); // userId → { at, payload }
+
+function buildStatus(userId, valid, message) {
+  const conn = readConn(userId);
+  const hasCookie = Boolean(conn && conn.cookie);
+  const autoLogin = Boolean(conn && conn.auto_login);
+  const hasPassword = Boolean(conn && conn.sso_password_enc);
+  return {
+    ok: Boolean(valid),
+    configured: hasCookie,
+    valid: Boolean(valid),
+    username: (conn && conn.sso_username) || "",
+    autoLogin,
+    hasPassword,
+    message: message || (conn && conn.auth_message) || "",
+    checkedAt: (conn && conn.auth_checked_at) || "",
+    cookieUpdatedAt: (conn && conn.cookie_updated_at) || "",
+    lastSyncAt: (conn && conn.last_sync_at) || "",
+    serverUrl: (conn && conn.server_url) || "",
+  };
+}
+
+router.get("/plm/auth/status", async (req, res) => {
+  const force = req.query.force === "1";
+  const cached = statusCache.get(req.userId);
+  if (!force && cached && Date.now() - cached.at < 60000) {
+    return res.json(cached.payload);
+  }
+  const conn = readConn(req.userId);
+  if (!conn || !conn.cookie) {
+    const payload = buildStatus(req.userId, false, "还没有登录过 PLM");
+    statusCache.set(req.userId, { at: Date.now(), payload });
+    return res.json(payload);
+  }
+  const p = await probeCookie(conn.server_url, conn.cookie);
+  if (p.ok) markAuth(req.userId, "ok", "");
+  else markAuth(req.userId, "expired", p.reason || "登录态已过期");
+  const payload = buildStatus(req.userId, p.ok, p.ok ? "" : p.reason || "登录态已过期");
+  statusCache.set(req.userId, { at: Date.now(), payload });
+  res.json(payload);
+});
+
+// ═══════════════════════════════════════════════
+// 自动登录：POST /plm/auth/login { username, password, remember }
+// ═══════════════════════════════════════════════
+router.post("/plm/auth/login", async (req, res) => {
+  const { username, password, remember = true, server_url } = req.body || {};
+  const user = String(username || "").trim();
+  const pass = String(password || "");
+  if (!user || !pass) {
+    return res.status(400).json({ ok: false, error: "请填写 PLM 账号和密码" });
+  }
+  const existing = readConn(req.userId);
+  const base = String(server_url || (existing && existing.server_url) || "https://plm.sugon.com/3dspace").replace(/\/+$/, "");
+  try {
+    const r = await loginWithPassword({ username: user, password: pass, baseUrl: base });
+    saveCookie(req.userId, r.cookie, {
+      username: user,
+      encPassword: remember ? encryptPassword(pass) : "",
+      autoLogin: remember ? 1 : 0,
+    });
+    if (server_url) {
+      db.prepare("UPDATE plm_connection SET server_url=? WHERE owner_id=?").run(base, req.userId);
+    }
+    statusCache.set(req.userId, { at: 0, payload: null });
+    res.json({
+      ok: true,
+      message: "登录成功，Cookie 已自动获取",
+      cookieSavedAt: new Date().toLocaleString("zh-CN"),
+      remember: Boolean(remember),
+    });
+  } catch (e) {
+    markAuth(req.userId, "failed", e.message);
+    statusCache.set(req.userId, { at: 0, payload: null });
+    const code = e.code === "network" ? 502 : e.code === "bad_input" ? 400 : 401;
+    res.status(code).json({ ok: false, error: e.message, needManual: true });
+  }
+});
+
+// ═══════════════════════════════════════════════
+// 续期：POST /plm/auth/refresh —— 用已存密码重登
+// ═══════════════════════════════════════════════
+router.post("/plm/auth/refresh", async (req, res) => {
+  try {
+    const { relogged } = await ensureSession(req.userId, { force: true });
+    statusCache.set(req.userId, { at: 0, payload: null });
+    res.json({ ok: true, relogged, message: relogged ? "已自动重新登录" : "登录态仍然有效" });
+  } catch (e) {
+    const conn = readConn(req.userId);
+    const hasPassword = Boolean(conn && storedPassword(conn));
+    res.status(401).json({
+      ok: false,
+      error: e.message,
+      needPassword: !hasPassword,
+    });
+  }
+});
+
+// ═══════════════════════════════════════════════
+// 兜底：POST /plm/auth/browser —— 打开浏览器人工登录
+// ═══════════════════════════════════════════════
+router.post("/plm/auth/browser", (req, res) => {
+  try {
+    const child = spawn(process.execPath, [BROWSER_LOGIN_SCRIPT, String(req.userId)], {
+      detached: true,
+      stdio: "ignore",
+      cwd: path.resolve(__dirname, "../.."),
+    });
+    child.unref();
+    statusCache.set(req.userId, { at: 0, payload: null });
+    res.json({ started: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: "无法启动登录进程：" + e.message });
+  }
+});
+
+// ═══════════════════════════════════════════════
+// 忘记密码：POST /plm/auth/forget
+// ═══════════════════════════════════════════════
+router.post("/plm/auth/forget", (req, res) => {
+  clearCredentials(req.userId);
+  res.json({ ok: true });
+});
+
+// ═══════════════════════════════════════════════
 // GET /plm/projects — PLM 项目列表（当前用户）
 // ═══════════════════════════════════════════════
 router.get("/plm/projects", async (req, res) => {
   try {
-    const adapter = getAdapter(req.userId);
+    const adapter = await getAdapterAsync(req.userId);
     const data = await adapter.fetchProjects();
     res.json({ ok: true, data });
   } catch (error) {
@@ -160,7 +310,7 @@ router.post("/plm/sync", async (req, res) => {
   let warehouseRows = [];
 
   try {
-    const adapter = getAdapter(req.userId);
+    const adapter = await getAdapterAsync(req.userId);
     // 尝试拉取
     warehouseRows = await adapter.fetchWarehouse(plmOid, treeLabel);
     // 如果返回空且未指定仓库，尝试默认「青海」

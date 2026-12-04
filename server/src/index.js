@@ -27,6 +27,8 @@ import plmRouter from "./routes/plm.js";
 import quickNotesRouter from "./routes/quick-notes.js";
 import quickSchedulesRouter from "./routes/quick-schedules.js";
 import tencentDocsRouter from "./routes/tencent-docs.js";
+import priceQueryRouter from "./routes/price-query.js";
+import { warmUp as warmUpPlmAuth } from "./plm/plmAuth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -83,6 +85,7 @@ app.use("/api", plmRouter);
 app.use("/api", quickNotesRouter);
 app.use("/api", quickSchedulesRouter);
 app.use("/api", tencentDocsRouter);
+app.use("/api", priceQueryRouter);
 
 // === 生产模式：托管前端静态文件 ===
 const clientDist = path.resolve(__dirname, "../../client/dist");
@@ -118,4 +121,18 @@ app.listen(PORT, () => {
   if (process.env.NODE_ENV === "production") {
     console.log("[HPM] Production mode — single process, no Vite dev server needed");
   }
+
+  // === PLM 登录态保活 ===
+  // 启动 8 秒后预热一次，之后每 25 分钟检查：Cookie 过期且存了密码就自动重登，
+  // 让「库存管理」打开即用，不用用户先点一下。
+  const KEEPALIVE_MS = 25 * 60 * 1000;
+  setTimeout(() => {
+    warmUpPlmAuth()
+      .then((n) => n && console.log(`[plm-auth] 启动预热完成，${n} 个账号`))
+      .catch(() => {});
+  }, 8000);
+  const plmTimer = setInterval(() => {
+    warmUpPlmAuth().catch(() => {});
+  }, KEEPALIVE_MS);
+  plmTimer.unref();
 });

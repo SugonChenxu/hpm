@@ -59,6 +59,9 @@ coverage/
 server/src/sessions/
 server/backups/
 
+# 浏览器登录配置与本地密钥（含 PLM / SOA 登录态、加密密钥，绝不入库）
+server/data/
+
 # Forge portable package build artifact (one-off zip, not source)
 forge-package.zip
 *.db

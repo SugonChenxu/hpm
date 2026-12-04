@@ -41,6 +41,13 @@ export default function InventoryPage() {
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState(null);
   const [sortDir, setSortDir] = useState("asc");
+  const [auth, setAuth] = useState(null); // PLM 登录态
+
+  const loadAuth = useCallback(() => {
+    api.plm.authStatus(false).then(setAuth).catch(() => setAuth(null));
+  }, []);
+
+  useEffect(() => { loadAuth(); }, [loadAuth]);
 
   useEffect(() => {
     api.projects.list({}).then((r) => {
@@ -118,14 +125,36 @@ export default function InventoryPage() {
     <Box sx={{ p: 3 }}>
       <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1 }}>
         <PageHeader title="库存管理" subtitle="从 PLM 研发库房拉取项目库存" />
-        <Button variant="outlined" size="small" onClick={() => setShowSettings((s) => !s)}>
-          ⚙ PLM 设置
-        </Button>
+        <Stack direction="row" spacing={1} alignItems="center">
+          {auth && (
+            <Chip
+              size="small"
+              label={
+                auth.valid
+                  ? `PLM 已登录${auth.username ? "：" + auth.username : ""}`
+                  : auth.configured
+                  ? "PLM 登录已过期"
+                  : "PLM 未登录"
+              }
+              color={auth.valid ? "success" : auth.configured ? "warning" : "default"}
+              variant={auth.valid ? "outlined" : "filled"}
+              onClick={() => setShowSettings(true)}
+              sx={{ cursor: "pointer" }}
+            />
+          )}
+          <Button variant="outlined" size="small" onClick={() => setShowSettings((s) => !s)}>
+            ⚙ PLM 设置
+          </Button>
+        </Stack>
       </Box>
 
       {showSettings && (
         <PLMConnectionCard
-          onSaved={() => projectId && api.plm.link(projectId).then((r) => setLink(r.data)).catch(() => {})}
+          onSaved={() => {
+            loadAuth();
+            projectId && api.plm.link(projectId).then((r) => setLink(r.data)).catch(() => {});
+            projectId && loadInventory(projectId);
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -150,7 +179,21 @@ export default function InventoryPage() {
         )}
       </Stack>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+      {error && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            /登录|鉴权|Cookie|过期/.test(error) ? (
+              <Button color="inherit" size="small" onClick={() => setShowSettings(true)}>
+                去登录
+              </Button>
+            ) : null
+          }
+        >
+          {error}
+        </Alert>
+      )}
 
       <TextField size="small" placeholder="搜索物料号/描述/物料组..." value={search}
         onChange={(e) => setSearch(e.target.value)} sx={{ mb: 1.5, minWidth: 300 }} />

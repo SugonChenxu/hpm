@@ -16,7 +16,11 @@ async function request(url, options = {}) {
     if (res.status === 401 && json.code === "UNAUTHENTICATED" && unauthorizedHandler) {
       unauthorizedHandler();
     }
-    throw new Error(json.error || "请求失败");
+    const err = new Error(json.error || "请求失败");
+    // 透传业务标记（如价格查询令牌失效 needLogin），供页面区分处理
+    err.status = res.status;
+    if (json.needLogin) err.needLogin = true;
+    throw err;
   }
   return json;
 }
@@ -204,6 +208,12 @@ export const api = {
     connection: () => request("/plm/connection"),
     updateConnection: (data) =>
       request("/plm/connection", { method: "PUT", body: JSON.stringify(data) }),
+    // 登录态与自动登录
+    authStatus: (force) => request(`/plm/auth/status${force ? "?force=1" : ""}`),
+    login: (data) => request("/plm/auth/login", { method: "POST", body: JSON.stringify(data) }),
+    refresh: () => request("/plm/auth/refresh", { method: "POST", body: "{}" }),
+    browserLogin: () => request("/plm/auth/browser", { method: "POST", body: "{}" }),
+    forgetPassword: () => request("/plm/auth/forget", { method: "POST", body: "{}" }),
     projects: () => request("/plm/projects"),
     link: (projectId) => request(`/plm/link?project_id=${projectId}`),
     sync: (data) => request("/plm/sync", { method: "POST", body: JSON.stringify(data) }),
@@ -274,6 +284,12 @@ export const api = {
   cache: {
     invalidate: (projectId) =>
       request("/cache/invalidate", { method: "POST", body: JSON.stringify({ project_id: projectId }) }),
+  },
+  // 快速工具 → 价格查询
+  priceQuery: {
+    status: (force) => request(`/price-query/status${force ? "?force=1" : ""}`),
+    query: (codes) => request("/price-query", { method: "POST", body: JSON.stringify({ codes }) }),
+    refresh: () => request("/price-query/refresh", { method: "POST" }),
   },
   // 认证
   auth: {

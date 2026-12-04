@@ -12,6 +12,7 @@ import MaterialListPage from "./pages/MaterialListPage";
 import InventoryPage from "./pages/InventoryPage";
 import QuickNotesPage from "./pages/QuickNotesPage";
 import QuickSchedulePage from "./pages/QuickSchedulePage";
+import PriceQueryPage from "./pages/PriceQueryPage";
 import MeetingListPage from "./pages/MeetingListPage";
 import WeeklyReportPage from "./pages/WeeklyReportPage";
 import RedirectLegacyRoutes from "./components/layout/RedirectLegacyRoutes";
@@ -54,6 +55,7 @@ function AppInner() {
           <Route path="/inventory" element={<InventoryPage />} />
           <Route path="/notes" element={<QuickNotesPage />} />
           <Route path="/quick-schedules" element={<QuickSchedulePage />} />
+          <Route path="/price-query" element={<PriceQueryPage />} />
           <Route path="/meetings" element={<MeetingListPage />} />
           <Route path="/reports" element={<WeeklyReportPage />} />
           <Route path="/users" element={<UserManagementPage />} />

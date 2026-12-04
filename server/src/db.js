@@ -973,4 +973,39 @@ try {
   }
 }
 
+// =====================================================
+// PLM 自动登录：plm_connection 增加账号与登录态字段
+// 密码用 AES-256-GCM 加密后存（见 src/utils/secretbox.js）
+// =====================================================
+const PLM_AUTH_COLUMNS = [
+  ["sso_username", "TEXT DEFAULT ''"],
+  ["sso_password_enc", "TEXT DEFAULT ''"],
+  ["auto_login", "INTEGER DEFAULT 0"],
+  ["auth_status", "TEXT DEFAULT ''"],
+  ["auth_message", "TEXT DEFAULT ''"],
+  ["auth_checked_at", "TEXT DEFAULT ''"],
+  ["cookie_updated_at", "TEXT DEFAULT ''"],
+];
+for (const [col, def] of PLM_AUTH_COLUMNS) {
+  try {
+    db.exec(`ALTER TABLE plm_connection ADD COLUMN ${col} ${def}`);
+  } catch (e) {
+    if (!e.message.includes("duplicate column name")) {
+      console.warn(`Migration plm_connection.${col}:`, e.message);
+    }
+  }
+}
+
+// =====================================================
+// 价格查询（快速工具）：SOA 物料价格接口的登录令牌
+// 令牌来自 OA 会话（DP_Token），单行表，全局共享
+// =====================================================
+db.exec(`
+CREATE TABLE IF NOT EXISTS price_query_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    token TEXT DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+`);
+
 export default db;
