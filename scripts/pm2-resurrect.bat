@@ -1,9 +1,17 @@
 @echo off
-REM HPM PM2 开机自启脚本
-REM 由注册表 HKCU\Run 触发，登录后延迟 15 秒执行 pm2 resurrect
+REM ===================================================================
+REM  Forge / HPM - PM2 手动恢复脚本（备用）
+REM
+REM  【2026-11-23 起不再是开机自启】原 HKCU\Run 自启项已删除：
+REM  重启后本脚本与 Forge-Health-Watchdog 计划任务同时 resurrect，
+REM  产生双 Daemon 抢管道，把恢复卡死一小时。现在重启后的恢复
+REM  完全由看门狗（每 2 分钟）负责，本脚本仅保留作手动兜底。
+REM ===================================================================
+setlocal
 
-REM 等待 15 秒让网络/系统就绪
-timeout /t 15 /nobreak >nul
+call "D:\HPM\scripts\find-node.bat"
+if "%NODE%"=="" exit /b 1
+if "%PM2%"=="" exit /b 1
 
-REM 用完整路径执行 pm2 resurrect，不依赖 PATH
-"C:\Users\chenxu\.workbuddy\binaries\node\versions\22.22.2\node.exe" "C:\Users\chenxu\.workbuddy\binaries\node\versions\22.22.2\node_modules\pm2\bin\pm2" resurrect
+cd /d D:\HPM
+"%NODE%" "%PM2%" resurrect >> "D:\HPM\scripts\pm2-boot.log" 2>&1

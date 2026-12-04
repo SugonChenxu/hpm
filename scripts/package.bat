@@ -20,12 +20,17 @@ REM 4. 前端构建产物
 xcopy /E /I /Q client\dist "%PKG%\client\dist"
 
 REM 5. 便携 Node 运行时（优先取 WorkBuddy 管理的 Node 22，与 better-sqlite3 编译版本匹配）
-if exist "%USERPROFILE%\.workbuddy\binaries\node\versions\22.22.2\node.exe" (
-  copy /Y "%USERPROFILE%\.workbuddy\binaries\node\versions\22.22.2\node.exe" "%PKG%\forge-node\node.exe" >nul
-) else (
-  echo [警告] 未找到内置 Node 22，请确认 WorkBuddy 已安装 Node 22.22.2，或手动放置 node.exe 到 forge-node\
+REM    运行时扫描 versions 目录，不硬编码版本号后缀（该目录名会变，如 22.22.2 -> 22.22.2-6）
+set "NODESRC="
+for /f "delims=" %%D in ('dir /b /ad /o-n "%USERPROFILE%\.workbuddy\binaries\node\versions" 2^>nul') do (
+  if not defined NODESRC if exist "%USERPROFILE%\.workbuddy\binaries\node\versions\%%D\node.exe" set "NODESRC=%USERPROFILE%\.workbuddy\binaries\node\versions\%%D\node.exe"
 )
-echo 已复制 Node 运行时。
+if defined NODESRC (
+  copy /Y "%NODESRC%" "%PKG%\forge-node\node.exe" >nul
+  echo 已复制 Node 运行时: %NODESRC%
+) else (
+  echo [警告] 未找到 WorkBuddy 管理的 Node 22，请手动放置 node.exe 到 forge-node\
+)
 
 REM 6. 启动 / 运维脚本模板
 copy /Y scripts\portable\启动.bat "%PKG%\"
