@@ -72,3 +72,6 @@ server/*.db-shm
 server/*.db-wal
 Pasted image*
 Pasted image*
+
+# 守护进程运行时心跳文件
+scripts/watchdog.hb
