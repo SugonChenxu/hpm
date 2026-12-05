@@ -5,6 +5,9 @@ import {
   listEndedMeetings,
   getRecordList,
   getSmartMinutes,
+  getYuanbaoMinutes,
+  isPermissionError,
+  isQuotaError,
 } from "../adapters/tencent-meeting.js";
 
 const router = Router();
@@ -58,8 +61,22 @@ router.post("/meetings/fetch", async (req, res) => {
       });
     }
 
-    // 2. 拉取全量会议
-    const meetings = listEndedMeetings();
+    // 2. 拉取会议（CLI 默认仅最近 30 天，可按 days 扩大回溯范围）
+    const days = parseInt(req.body?.days ?? req.query?.days, 10) || 30;
+    let meetings;
+    try {
+      meetings = listEndedMeetings({ days });
+    } catch (e) {
+      if (isQuotaError(e)) {
+        return res.status(429).json({
+          ok: false,
+          error:
+            "腾讯会议 CLI 调用次数已达上限（免费 AI 服务额度用完）。需购买腾讯会议 AI 服务席位，或等待额度重置后重试。",
+          quota_exceeded: true,
+        });
+      }
+      throw e;
+    }
     if (meetings.length === 0) {
       return res.json({
         ok: true,
@@ -67,20 +84,25 @@ router.post("/meetings/fetch", async (req, res) => {
       });
     }
 
-    // 3. 查询已存在的 external_id（去重）
+    // 3. 去重键 = external_id + start_time
+    //    ⚠️ 周期性会议的每场实例共享同一个 meeting_id（external_id），
+    //    仅按 external_id 去重会把同一周会的多场记录合并成一条，必须叠加 start_time。
     const existingRows = db
-      .prepare("SELECT external_id FROM meetings WHERE platform = 'tencent' AND external_id IS NOT NULL")
+      .prepare(
+        "SELECT external_id, start_time FROM meetings WHERE platform = 'tencent' AND external_id IS NOT NULL"
+      )
       .all();
-    const existingIds = new Set(existingRows.map((r) => r.external_id));
+    const keyOf = (extId, startTime) => `${extId || ""}|${startTime || ""}`;
+    const existingIds = new Set(existingRows.map((r) => keyOf(r.external_id, r.start_time)));
 
     // 4. 筛选新增会议
-    const newItems = meetings.filter((m) => !existingIds.has(m.meeting_id));
+    const newItems = meetings.filter((m) => !existingIds.has(keyOf(m.meeting_id, m.start_time)));
 
     // 5. 批量入库
     const insertStmt = db.prepare(`
       INSERT INTO meetings
-        (platform, external_id, meeting_code, title, start_time, end_time, duration_minutes, owner_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (platform, external_id, sub_meeting_id, meeting_code, title, start_time, end_time, duration_minutes, owner_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     let newCount = 0;
@@ -95,6 +117,7 @@ router.post("/meetings/fetch", async (req, res) => {
         const result = insertStmt.run(
           "tencent",
           m.meeting_id,
+          m.sub_meeting_id || "",
           m.meeting_code || "",
           m.subject,
           m.start_time || null,
@@ -171,7 +194,7 @@ router.get("/meetings/:id/minutes", async (req, res) => {
       });
     }
 
-    // 获取录制列表
+    // 获取录制文件列表（新 CLI：record search --meeting-id）
     let records;
     try {
       records = getRecordList(meeting.external_id);
@@ -180,7 +203,7 @@ router.get("/meetings/:id/minutes", async (req, res) => {
       return res.json({
         ok: true,
         data: null,
-        message: "获取录制列表失败，该会议可能无录制",
+        message: `获取录制列表失败：${e.message}`,
       });
     }
 
@@ -188,48 +211,78 @@ router.get("/meetings/:id/minutes", async (req, res) => {
       return res.json({
         ok: true,
         data: null,
-        message: "该会议暂无录制",
+        message: "该会议暂无录制，无法生成智能纪要",
       });
     }
 
-    // 取第一个录制文件
-    const record = records[0];
-    const recordFileId = record.record_file_id || record.id || record.file_id;
-    if (!recordFileId) {
+    // 优先取有智能纪要的录制文件，逐个尝试（最多 3 个），规避单个文件无观看权限
+    // ⚠️ 周期会议的 external_id 是周期级 ID，record search 会带回多个场次的录制，
+    // 需按开会日期过滤，避免把别的场次纪要错配到本场。
+    const meetDay = (meeting.start_time || "").slice(0, 10);
+    let pool = records.filter((r) => r.record_file_id);
+    if (meetDay) {
+      const sameDay = pool.filter((r) => (r.record_start_time || "").slice(0, 10) === meetDay);
+      if (sameDay.length > 0) pool = sameDay;
+    }
+    const candidates = pool
+      .sort((a, b) => Number(!!b.has_smart_minutes) - Number(!!a.has_smart_minutes))
+      .slice(0, 3);
+
+    let minutes = null;
+    let usedRecordFileId = null;
+    let permErr = null;
+    for (const rec of candidates) {
+      try {
+        minutes = getSmartMinutes(rec.record_file_id);
+        if (minutes && minutes.text) {
+          usedRecordFileId = rec.record_file_id;
+          break;
+        }
+      } catch (e) {
+        console.warn(
+          `[minutes] getSmartMinutes(${rec.record_file_id}) failed for meeting ${id}:`,
+          e.message
+        );
+        if (isPermissionError(e)) permErr = e;
+      }
+    }
+
+    if (!minutes || !minutes.text) {
+      // 兜底：走元宝纪要（minutes get），该通道不受录制文件观看权限限制
+      try {
+        minutes = getYuanbaoMinutes(meeting.external_id, {
+          subMeetingId: meeting.sub_meeting_id || undefined,
+        });
+        if (minutes && minutes.text) usedRecordFileId = null;
+      } catch (e) {
+        console.warn(`[minutes] getYuanbaoMinutes failed for meeting ${id}:`, e.message);
+        if (isQuotaError(e)) {
+          return res.json({
+            ok: true,
+            data: null,
+            message:
+              "腾讯会议 CLI 调用次数已达上限（免费 AI 服务额度用完）：需购买腾讯会议 AI 服务席位，或等待额度重置后再拉取",
+            quota_exceeded: true,
+          });
+        }
+      }
+    }
+
+    if (!minutes || !minutes.text) {
       return res.json({
         ok: true,
         data: null,
-        message: "录制文件 ID 缺失",
+        message: permErr
+          ? "该会议录制文件的智能纪要需「观看权限」：请在腾讯会议中申请录制权限，或让主持人开放共享后再拉取"
+          : "该会议暂无 AI 智能纪要（可能录制未开启 AI 纪要，或已过期）",
+        permission_required: !!permErr,
       });
     }
 
-    // 获取智能纪要
-    let minutesResult;
-    try {
-      minutesResult = getSmartMinutes(meeting.external_id, recordFileId);
-    } catch (e) {
-      console.warn(`[minutes] getSmartMinutes failed for meeting ${id}:`, e.message);
-      return res.json({
-        ok: true,
-        data: null,
-        message: `获取智能纪要失败: ${e.message}`,
-      });
-    }
-
-    const minutesData =
-      minutesResult && minutesResult.data ? minutesResult.data : minutesResult;
-
-    // 提取纪要内容
-    const content =
-      typeof minutesData === "string"
-        ? minutesData
-        : typeof minutesData.content === "string"
-          ? minutesData.content
-          : JSON.stringify(minutesData, null, 2);
-    const summary = (minutesData && minutesData.summary) || "";
-    const actionItems = (minutesData && minutesData.action_items) ||
-                        (minutesData && minutesData.todos) ||
-                        [];
+    const content = minutes.text;
+    const summary = minutes.summary || "";
+    const actionItems = minutes.todos || [];
+    const recordFileId = usedRecordFileId;
 
     // 缓存入库
     db.prepare(`

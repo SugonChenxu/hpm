@@ -377,6 +377,15 @@ try {
   }
 }
 
+// 迁移：meetings.sub_meeting_id（腾讯会议周期会议实例 ID，用于按场次拉元宝纪要）
+try {
+  db.exec(`ALTER TABLE meetings ADD COLUMN sub_meeting_id TEXT DEFAULT ''`);
+} catch (e) {
+  if (!e.message.includes("duplicate column name")) {
+    console.warn("Migration meetings.sub_meeting_id:", e.message);
+  }
+}
+
 // =====================================================
 // 看板模块迁移：tasks 表新增字段
 // =====================================================

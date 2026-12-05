@@ -28,10 +28,18 @@
 
 | 功能 | 描述 | 状态 |
 |------|------|:--:|
-| **手动拉取会议** | 前端点按钮 → 后端调 `tmeet meeting list-ended` → 去重入库 → 返回列表 | ✅ |
+| **手动拉取会议** | 前端点按钮 → 后端调 `tmeet meeting list-ended --start/--end` → 按 `external_id + start_time` 去重入库 → 返回列表 | ✅ |
 | **会议列表展示** | 表格：会议标题、开始时间、时长、参会人数、会议号；按时间倒序；支持标题搜索 | ✅ |
-| **查看 AI 纪要** | 点击会议 → 调 `tmeet record smart-minutes` → 前端 Markdown 渲染展示（含摘要 + 待办提取） | ✅ |
+| **查看 AI 纪要** | 点击会议 → 后端调 `tmeet record content --action minutes`（主）/ `tmeet minutes get`（兜底）→ 前端 Markdown 渲染（含摘要 + 待办提取） | ✅ |
 | **登录检查** | 调 tmeet 前检查 `tmeet auth status`，未登录提示用户 | ✅ |
+
+> **CLI 接口版本说明（2026-12 实测 tmeet v1.1.2）**：旧命令 `record list` / `record smart-minutes` 已被官方废弃，现行为 `record search`（查录制文件）+ `record content --action minutes|todos|transcript|paragraphs|timeline`。适配器已按新接口重写，勿回退旧命令。
+>
+> **两条拉取通道**：
+> 1. `record content --action minutes`：按录制文件取 AI 纪要正文，**需该录制文件的「观看权限」**（`permission_status=can_view`），无权限时腾讯返回业务码 `500249`。
+> 2. `minutes get --meeting-id [--sub-meeting-id]`（元宝纪要）：按会议/场次取全局纪要，不受录制文件观看权限限制，作为无权限时的兜底通道。
+>
+> **额度约束**：tmeet CLI 走腾讯「AI 服务使用次数」，超限时所有接口返回业务码 `500246`（提示购买 AI 服务席位），Forge 对该错误单独返回 429 + 友好提示。
 
 ### 已实现功能（超出原 MVP 设计，代码已提供）
 
@@ -130,6 +138,8 @@ CREATE TABLE IF NOT EXISTS smart_minutes (
 |---|------|
 | Q1 | `tmeet meeting list-ended` 输出格式？（JSON/文本） |
 | Q2 | `tmeet record smart-minutes` 纪要格式？（Markdown/JSON） |
+
+> **已解（2026-12 实测）**：两者均为 JSON 包封 `{"data": ...}`；`list-ended --compact` 默认只回最近 30 天（需更长历史须显式传 `--start/--end`）；纪要正文在 `data.meeting_minute.minute`（Markdown 纯文本），待办在 `data.meeting_minute.todos`。
 | Q3 | 拉取时间范围如何控制？默认返回最近多少条？ |
 | Q4 | 纪要缓存策略：按需拉取还是拉列表时批量拉？ |
 | Q5 | 路由：独立 `/meetings` 还是挂项目下 `/projects/:id/meetings`？ |

@@ -2,6 +2,20 @@
 
 > 每次代码迭代的变更记录，字段：修改模块 / 新增功能 / 缺陷修复 / 接口调整 / 参数变动。
 
+## 2026-12-05 — 【会议纪要】腾讯会议拉取链路修复：适配 tmeet CLI 新接口 + 周期会议去重 + 权限/额度兜底
+- 模块：`server/src/adapters/tencent-meeting.js`、`server/src/routes/meetings.js`、`server/src/db.js`、`docs/modules/05-会议纪要模块-PRD-v2.md`
+- **缺陷修复（阻断级）**：tmeet CLI 已升级至 v1.1.2，旧命令 `record list --meeting-id` 与 `record smart-minutes` 被官方废弃（实测报 `unknown flag: --meeting-id`），导致「查看 AI 纪要」整条链路不可用（`smart_minutes` 表长期为 0 行）。
+  - 改为 `record search --meeting-id`（查录制文件，含 `record_file_id`/`has_smart_minutes`/`has_transcript_content`）+ `record content --action minutes --record-file-id`（取纪要正文）。
+  - 纪要正文解析：`data.meeting_minute.minute`（Markdown 文本）、`todos`（待办）；摘要从正文「会议摘要：」段自动截取（≤400 字）。
+- **缺陷修复**：会议去重键由 `external_id` 改为 **`external_id + start_time`**——周期性会议每场实例共享同一个 `meeting_id`，旧逻辑会把同一周会多场实例合并成一条（实测 4 场「鸭绿江项目例会」只有 1 条能入库）。
+- **新增**：`meetings.sub_meeting_id` 字段（迁移自动执行）——存腾讯会议周期会议实例 ID，供元宝纪要按场次精确拉取。
+- **新增**：纪要无录制观看权限时自动兜底 `tmeet minutes get --meeting-id [--sub-meeting-id]`（元宝纪要通道，不受录制分享权限限制）；录制文件按开会日期过滤，避免周期会议跨场次错配。
+- **新增**：`GET /api/meetings/:id/minutes` 增加 `permission_required` / `quota_exceeded` 标记与友好文案；`POST /api/meetings/fetch` 支持 `days` 参数（默认 30，CLI 原默认仅回最近 30 天），额度超限时返回 429。
+- **新增**：适配器补充 `getYuanbaoMinutes` / `searchYuanbaoMinutes` / `getTodos` / `getTimeline` / `getTranscript` / `getAuthStatus` / `isQuotaError`；CLI 调用方式改为 `process.execPath + tmeet.js`，不再依赖 `.cmd/.sh` 包装脚本与 PATH。
+- **实测结论（额度超限前的实测数据）**：`auth status` Logged in；`list-ended` 返回 9 场（近 30 天）；15 个录制文件中仅 1 个 `can_view`、其余 `can_apply`；有权限的录制可成功拉到纪要正文 2698 字 / 待办 6 条 / 时间轴 4.5KB，逐字稿与分段可直接读取。
+- **验证**：`node --check` 通过；forge 重启 online（200）；数据库迁移后 `meetings.sub_meeting_id` 列已存在。
+- ⚠️ **未完成运行时验证**：测试过程耗尽腾讯会议 CLI 免费额度（业务码 `500246`「当前 MCP/CLI 使用次数已达上限」），此后所有远程调用均被拒，需额度重置或购买 AI 服务席位后才能端到端回归。
+
 ## 2026-12-01 — 【快速排期】PPT 导出全局微软雅黑 + 关键节点字体加粗
 - 模块：`server/src/quick-schedule-pptx.js`
 - 新增：导出 PPT 全局字体设为**微软雅黑**——`pptx.theme` 设置 latin 字体，并在 zip 后处理阶段补写 theme 的 `ea/cs`（东亚/复杂文）字体（pptxgenjs 只写 latin，ea 为空时中文会回退默认宋体）。
