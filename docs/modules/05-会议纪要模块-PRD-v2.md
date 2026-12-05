@@ -29,9 +29,13 @@
 | 功能 | 描述 | 状态 |
 |------|------|:--:|
 | **手动拉取会议** | 前端点按钮 → 后端调 `tmeet meeting list-ended --start/--end` → 按 `external_id + start_time` 去重入库 → 返回列表 | ✅ |
-| **会议列表展示** | 表格：会议标题、开始时间、时长、参会人数、会议号；按时间倒序；支持标题搜索 | ✅ |
-| **查看 AI 纪要** | 点击会议 → 后端调 `tmeet record content --action minutes`（主）/ `tmeet minutes get`（兜底）→ 前端 Markdown 渲染（含摘要 + 待办提取） | ✅ |
+| **会议列表展示** | 表格：会议标题、开始时间、时长、参会人数、会议号、纪要/参会人补齐状态；按时间倒序；支持标题搜索 | ✅ |
+| **拉取参会人** | `tmeet report participants --meeting-id [--sub-meeting-id]` → 归一化写入 `meetings.attendees_json` / `attendee_count` | ✅ |
+| **查看 AI 纪要** | 打开会议 → `GET /api/meetings/:id/detail` → 后端按「元宝纪要（`minutes get`）优先、录制纪要（`record content`）兜底」拉取 → 前端 Markdown 渲染（含摘要 + 待办提取） | ✅ |
 | **登录检查** | 调 tmeet 前检查 `tmeet auth status`，未登录提示用户 | ✅ |
+| **失败原因透传** | `classifyError()` 把腾讯业务码翻译成 `{kind, reason, hint}`，接口/前端直接展示可执行建议 | ✅ |
+
+> **数据获取成本**：列表 = 1 次调用/页；每场会议详情 = 1 次参会人 + 1~3 次纪要。故详情按需拉取并落库缓存，二次打开不耗额度。
 
 > **CLI 接口版本说明（2026-12 实测 tmeet v1.1.2）**：旧命令 `record list` / `record smart-minutes` 已被官方废弃，现行为 `record search`（查录制文件）+ `record content --action minutes|todos|transcript|paragraphs|timeline`。适配器已按新接口重写，勿回退旧命令。
 >

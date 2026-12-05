@@ -2,6 +2,20 @@
 
 > 每次代码迭代的变更记录，字段：修改模块 / 新增功能 / 缺陷修复 / 接口调整 / 参数变动。
 
+## 2026-12-05 — 【会议纪要】重做腾讯会议拉取：四字段（标题/时间/参会人/AI纪要）+ 失败原因透传
+- 模块：`server/src/routes/meetings.js`（整体重写）、`server/src/adapters/tencent-meeting.js`、`client/src/pages/MeetingListPage.jsx`、`client/src/components/meeting/MeetingDrawer.jsx`、`client/src/api/client.js`
+- **目标收敛**：只做腾讯会议——拉「会议标题 / 会议时间 / 参会人 / AI 纪要」四类关键信息，其余平台（全时/手动）保持原样不动。
+- **新增接口**：
+  - `GET /api/meetings/:id/detail?force=1` — 一次返回 `{meeting, attendees[], attendee_count, minutes, minutes_source, warnings[]}`，参会人与纪要均已落库缓存，二次打开不再消耗腾讯调用额度。
+  - `GET /api/meetings-tencent-status` — 登录态自检。
+- **AI 纪要通道顺序调整**：优先 `minutes get`（元宝纪要，1 次调用、不受录制文件观看权限限制），失败再回退 `record search + record content`（2 次调用、需观看权限）。原先只走录制通道，14/15 个录制无权限时必然拿不到。
+- **参会人**：`report participants --meeting-id [--sub-meeting-id] [--start/--end]`，归一化后写入 `meetings.attendees_json` + `attendee_count`。
+- **列表**：`GET /api/meetings` 增加 `has_minutes` / `has_attendees` 标记；页面新增「纪要 / 参会人」状态列与「补全纪要/参会人」按钮（每场 2 次调用，单次最多 5 场，遇额度告警立即停止）。
+- **失败原因透传（解决「拉不到但不知道为什么」）**：适配器新增 `classifyError()`，把腾讯业务码翻译成 `{kind, reason, hint}`——`500246` 额度耗尽、`500249` 无观看权限、`500294` 套餐不支持、token 失效；接口按 `kind` 返回 429/502 并带 `hint`，前端 Snackbar 与 Drawer 内 Alert 直接显示可执行建议。
+- **去重**：仍在 `external_id + start_time` 上做，已存在的会议改为「更新标题/会议号/结束时间/场次」而非跳过。
+- **验证**：`node --check` + `vite build` 通过；`GET /api/meetings` 返回 43 条并带新标记；`POST /api/meetings/fetch` 实测返回 `429 {kind:"quota", hint:"...需购买 AI 服务席位或更换账号..."}`；`GET /api/meetings/1/detail` 实测返回 `ok:true` + `warnings[{kind:"quota"}]`，不再整页报错。forge 重启 online（200）。
+- ⚠️ **仍被外部条件阻塞**：该账号腾讯会议 CLI 额度（业务码 `500246`）当前为 0，任何拉取动作都被腾讯侧拒绝。代码已就绪，额度恢复/换账号登录后即可直接出数。
+
 ## 2026-12-05 — 【会议纪要】腾讯会议拉取链路修复：适配 tmeet CLI 新接口 + 周期会议去重 + 权限/额度兜底
 - 模块：`server/src/adapters/tencent-meeting.js`、`server/src/routes/meetings.js`、`server/src/db.js`、`docs/modules/05-会议纪要模块-PRD-v2.md`
 - **缺陷修复（阻断级）**：tmeet CLI 已升级至 v1.1.2，旧命令 `record list --meeting-id` 与 `record smart-minutes` 被官方废弃（实测报 `unknown flag: --meeting-id`），导致「查看 AI 纪要」整条链路不可用（`smart_minutes` 表长期为 0 行）。

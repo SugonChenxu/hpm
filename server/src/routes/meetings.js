@@ -6,11 +6,169 @@ import {
   getRecordList,
   getSmartMinutes,
   getYuanbaoMinutes,
-  isPermissionError,
-  isQuotaError,
+  getParticipants,
+  classifyError,
 } from "../adapters/tencent-meeting.js";
 
 const router = Router();
+
+// =====================================================
+// 腾讯会议同步：可拉取的字段与策略
+// =====================================================
+// 标题 / 会议时间 / 会议号 —— 1 次 list-ended 调用即可批量拿到（低成本）
+// 参会人 —— 每场会 1 次 report participants 调用
+// AI 纪要 —— 每场会 1 次 minutes get（元宝纪要，无需录制权限）；
+//             失败再回退 record search + record content（2 次调用，需观看权限）
+// 因此「详情」（参会人 + 纪要）按需拉取并落库缓存，二次打开不再消耗额度。
+
+/** 拉取 AI 纪要：元宝纪要优先（1 次调用、不需录制权限），失败回退录制文件通道 */
+function resolveMinutes(meeting, { force = false } = {}) {
+  const cached = db.prepare("SELECT * FROM smart_minutes WHERE meeting_id = ?").get(meeting.id);
+  if (cached && !force && cached.content) {
+    return { minutes: cached, source: "cache", warning: null };
+  }
+
+  if (meeting.platform !== "tencent" || !meeting.external_id) {
+    return {
+      minutes: null,
+      source: null,
+      warning: {
+        kind: "platform",
+        reason: "该会议不是腾讯会议",
+        hint: "仅腾讯会议支持自动拉取 AI 纪要。",
+      },
+    };
+  }
+
+  const warnings = [];
+  let result = null;
+  let source = null;
+  let recordFileId = null;
+
+  // ---- 通道 1：元宝纪要（minutes get）
+  try {
+    const yb = getYuanbaoMinutes(meeting.external_id, {
+      subMeetingId: meeting.sub_meeting_id || undefined,
+    });
+    if (yb && yb.text) {
+      result = yb;
+      source = "yuanbao";
+    }
+  } catch (e) {
+    console.warn(`[minutes] yuanbao failed (meeting ${meeting.id}):`, e.message);
+    warnings.push(classifyError(e));
+  }
+
+  // ---- 通道 2：录制文件（record search + record content）
+  if (!result) {
+    try {
+      const records = getRecordList(meeting.external_id);
+      const meetDay = (meeting.start_time || "").slice(0, 10);
+      let pool = records.filter((r) => r.record_file_id);
+      if (meetDay) {
+        const sameDay = pool.filter((r) => (r.record_start_time || "").slice(0, 10) === meetDay);
+        if (sameDay.length > 0) pool = sameDay;
+      }
+      pool.sort((a, b) => Number(!!b.has_smart_minutes) - Number(!!a.has_smart_minutes));
+
+      for (const rec of pool.slice(0, 3)) {
+        try {
+          const smart = getSmartMinutes(rec.record_file_id);
+          if (smart && smart.text) {
+            result = smart;
+            source = "record";
+            recordFileId = rec.record_file_id;
+            break;
+          }
+        } catch (e) {
+          console.warn(`[minutes] record ${rec.record_file_id} failed:`, e.message);
+          warnings.push(classifyError(e));
+        }
+      }
+      if (!result && records.length === 0) {
+        warnings.push({
+          kind: "no_record",
+          reason: "该会议没有录制文件",
+          hint: "未开启云录制或录制已过期，无法生成 AI 纪要。",
+        });
+      }
+    } catch (e) {
+      console.warn(`[minutes] record search failed (meeting ${meeting.id}):`, e.message);
+      warnings.push(classifyError(e));
+    }
+  }
+
+  if (!result || !result.text) {
+    // 优先回传「额度」类告警，其次权限类，最后其它
+    const pick =
+      warnings.find((w) => w.kind === "quota") ||
+      warnings.find((w) => w.kind === "permission") ||
+      warnings[0] ||
+      {
+        kind: "empty",
+        reason: "未取到 AI 纪要",
+        hint: "该会议可能未开启 AI 纪要，或纪要已过期。",
+      };
+    return { minutes: null, source: null, warning: pick };
+  }
+
+  db.prepare(`
+    INSERT INTO smart_minutes
+      (meeting_id, record_file_id, content, summary, action_items_json, owner_id, fetched_at)
+    VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+    ON CONFLICT(meeting_id) DO UPDATE SET
+      record_file_id = excluded.record_file_id,
+      content = excluded.content,
+      summary = excluded.summary,
+      action_items_json = excluded.action_items_json,
+      owner_id = excluded.owner_id,
+      fetched_at = datetime('now','localtime')
+  `).run(
+    meeting.id,
+    recordFileId,
+    result.text,
+    result.summary || "",
+    JSON.stringify(result.todos || []),
+    meeting.owner_id
+  );
+
+  const saved = db.prepare("SELECT * FROM smart_minutes WHERE meeting_id = ?").get(meeting.id);
+  return { minutes: saved, source, warning: null };
+}
+
+/** 拉取参会人（report participants），落库缓存到 meetings.attendees_json */
+function resolveAttendees(meeting, { force = false } = {}) {
+  const cachedList = meeting.attendees_json ? JSON.parse(meeting.attendees_json || "[]") : [];
+  if (!force && cachedList.length > 0) {
+    return { list: cachedList, count: meeting.attendee_count || cachedList.length, warning: null };
+  }
+
+  if (meeting.platform !== "tencent" || !meeting.external_id) {
+    return {
+      list: cachedList,
+      count: meeting.attendee_count || cachedList.length,
+      warning: { kind: "platform", reason: "该会议不是腾讯会议", hint: "仅腾讯会议支持自动拉取参会人。" },
+    };
+  }
+
+  try {
+    const { list, total } = getParticipants(meeting.external_id, {
+      subMeetingId: meeting.sub_meeting_id || undefined,
+      start: meeting.start_time || undefined,
+      end: meeting.end_time || undefined,
+    });
+    const count = total || list.length;
+    if (list.length > 0) {
+      db.prepare(
+        "UPDATE meetings SET attendees_json = ?, attendee_count = ?, updated_at = datetime('now','localtime') WHERE id = ?"
+      ).run(JSON.stringify(list), count, meeting.id);
+    }
+    return { list, count, warning: null };
+  } catch (e) {
+    console.warn(`[attendees] failed (meeting ${meeting.id}):`, e.message);
+    return { list: cachedList, count: meeting.attendee_count || cachedList.length, warning: classifyError(e) };
+  }
+}
 
 // =====================================================
 // GET /api/meetings — 会议列表（支持 ?search= 标题模糊搜索）
@@ -44,266 +202,270 @@ router.get("/meetings", (req, res) => {
   }
 
   sql += " ORDER BY start_time DESC";
-  res.json({ ok: true, data: db.prepare(sql).all(...params) });
+  const rows = db.prepare(sql).all(...params);
+
+  // 标记是否已缓存 AI 纪要 / 参会人，前端据此决定是否需要「补全详情」
+  const idsWithMinutes = new Set(
+    db.prepare("SELECT meeting_id FROM smart_minutes").all().map((r) => r.meeting_id)
+  );
+  const data = rows.map((r) => ({
+    ...r,
+    has_minutes: idsWithMinutes.has(r.id),
+    has_attendees: !!r.attendees_json && r.attendees_json.length > 2,
+  }));
+
+  res.json({ ok: true, data });
 });
 
 // =====================================================
-// POST /api/meetings/fetch — 从腾讯会议拉取并入库
+// POST /api/meetings/fetch — 从腾讯会议拉取会议列表并入库
+//   body: { days?: 30, with_detail?: false, detail_limit?: 10 }
+//   只拉「标题 / 会议时间 / 会议号 / 场次」= 1 次 CLI 调用；
+//   with_detail=true 时对新入库的会议补拉参会人 + AI 纪要（每场 2 次调用，慎用）。
 // =====================================================
 router.post("/meetings/fetch", async (req, res) => {
   try {
-    // 1. 检查登录状态
-    const authed = checkAuth();
-    if (!authed) {
+    if (!checkAuth()) {
       return res.status(401).json({
         ok: false,
-        error: "tmeet 未登录，请在终端执行 tmeet auth login 后重试",
+        error: "tmeet 未登录",
+        hint: "请在终端执行 tmeet auth login 完成登录后重试。",
+        kind: "auth",
       });
     }
 
-    // 2. 拉取会议（CLI 默认仅最近 30 天，可按 days 扩大回溯范围）
     const days = parseInt(req.body?.days ?? req.query?.days, 10) || 30;
+    const withDetail = req.body?.with_detail === true;
+    const detailLimit = Math.min(parseInt(req.body?.detail_limit, 10) || 10, 20);
+
     let meetings;
     try {
       meetings = listEndedMeetings({ days });
     } catch (e) {
-      if (isQuotaError(e)) {
-        return res.status(429).json({
-          ok: false,
-          error:
-            "腾讯会议 CLI 调用次数已达上限（免费 AI 服务额度用完）。需购买腾讯会议 AI 服务席位，或等待额度重置后重试。",
-          quota_exceeded: true,
-        });
-      }
-      throw e;
-    }
-    if (meetings.length === 0) {
-      return res.json({
-        ok: true,
-        data: { new_count: 0, total: 0, message: "未拉取到任何会议" },
+      const info = classifyError(e);
+      console.warn("[POST /meetings/fetch] list-ended failed:", e.message);
+      return res.status(info.kind === "quota" ? 429 : 502).json({
+        ok: false,
+        error: info.reason,
+        hint: info.hint,
+        kind: info.kind,
+        code: info.code,
       });
     }
 
-    // 3. 去重键 = external_id + start_time
-    //    ⚠️ 周期性会议的每场实例共享同一个 meeting_id（external_id），
-    //    仅按 external_id 去重会把同一周会的多场记录合并成一条，必须叠加 start_time。
+    if (meetings.length === 0) {
+      return res.json({
+        ok: true,
+        data: { new_count: 0, updated_count: 0, total: 0, message: `最近 ${days} 天没有已结束的腾讯会议` },
+      });
+    }
+
+    // 去重键 = external_id + start_time
+    // ⚠️ 周期性会议每场实例共享同一个 meeting_id，仅按 external_id 去重会把多场合并成一条
     const existingRows = db
       .prepare(
-        "SELECT external_id, start_time FROM meetings WHERE platform = 'tencent' AND external_id IS NOT NULL"
+        "SELECT id, external_id, start_time, sub_meeting_id FROM meetings WHERE platform = 'tencent' AND external_id IS NOT NULL"
       )
       .all();
     const keyOf = (extId, startTime) => `${extId || ""}|${startTime || ""}`;
-    const existingIds = new Set(existingRows.map((r) => keyOf(r.external_id, r.start_time)));
+    const existingMap = new Map(existingRows.map((r) => [keyOf(r.external_id, r.start_time), r]));
 
-    // 4. 筛选新增会议
-    const newItems = meetings.filter((m) => !existingIds.has(keyOf(m.meeting_id, m.start_time)));
-
-    // 5. 批量入库
     const insertStmt = db.prepare(`
       INSERT INTO meetings
         (platform, external_id, sub_meeting_id, meeting_code, title, start_time, end_time, duration_minutes, owner_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const updateStmt = db.prepare(`
+      UPDATE meetings SET title = ?, meeting_code = ?, end_time = ?, duration_minutes = ?,
+        sub_meeting_id = COALESCE(NULLIF(?, ''), sub_meeting_id), updated_at = datetime('now','localtime')
+      WHERE id = ?
+    `);
 
     let newCount = 0;
-    const insertBatch = db.transaction((items) => {
+    let updatedCount = 0;
+    const newIds = [];
+
+    const syncBatch = db.transaction((items) => {
       for (const m of items) {
         const duration =
           m.start_time && m.end_time
-            ? Math.round(
-                (new Date(m.end_time).getTime() - new Date(m.start_time).getTime()) / 60000
-              )
+            ? Math.round((new Date(m.end_time) - new Date(m.start_time)) / 60000)
             : null;
-        const result = insertStmt.run(
-          "tencent",
-          m.meeting_id,
-          m.sub_meeting_id || "",
-          m.meeting_code || "",
-          m.subject,
-          m.start_time || null,
-          m.end_time || null,
-          duration,
-          req.userId
-        );
-        if (result.changes > 0) newCount++;
+        const key = keyOf(m.meeting_id, m.start_time);
+        const hit = existingMap.get(key);
+
+        if (hit) {
+          // 已存在：刷新标题/会议号/结束时间（会议可能被改名或延长）
+          updateStmt.run(
+            m.subject || "",
+            m.meeting_code || "",
+            m.end_time || null,
+            duration,
+            m.sub_meeting_id || "",
+            hit.id
+          );
+          updatedCount++;
+        } else {
+          const r = insertStmt.run(
+            "tencent",
+            m.meeting_id,
+            m.sub_meeting_id || "",
+            m.meeting_code || "",
+            m.subject || "（无标题）",
+            m.start_time || null,
+            m.end_time || null,
+            duration,
+            req.userId
+          );
+          if (r.changes > 0) {
+            newCount++;
+            newIds.push(r.lastInsertRowid);
+          }
+        }
       }
     });
 
-    if (newItems.length > 0) {
-      insertBatch(newItems);
+    syncBatch(meetings);
+
+    // 可选：为新入库会议补拉详情（参会人 + 纪要）
+    let detailSynced = 0;
+    const detailWarnings = [];
+    if (withDetail) {
+      const targets = db
+        .prepare(
+          `SELECT * FROM meetings WHERE id IN (${newIds.slice(0, detailLimit).map(() => "?").join(",") || "NULL"})`
+        )
+        .all(...newIds.slice(0, detailLimit));
+      for (const mtg of targets) {
+        const a = resolveAttendees(mtg, { force: false });
+        const mi = resolveMinutes(mtg, { force: false });
+        if (!a.warning || !mi.warning) detailSynced++;
+        if (a.warning?.kind === "quota" || mi.warning?.kind === "quota") {
+          const w = mi.warning?.kind === "quota" ? mi.warning : a.warning;
+          detailWarnings.push({ meeting: mtg.title, ...w });
+          break; // 额度用尽，停止后续调用
+        }
+      }
     }
 
     const total = db
-      .prepare("SELECT COUNT(*) as cnt FROM meetings WHERE platform = 'tencent'")
-      .get().cnt;
+      .prepare("SELECT COUNT(*) as cnt FROM meetings WHERE platform = 'tencent' AND owner_id = ?")
+      .get(req.userId).cnt;
+
+    const parts = [`新增 ${newCount} 场`];
+    if (updatedCount) parts.push(`更新 ${updatedCount} 场`);
+    if (withDetail) parts.push(`补全详情 ${detailSynced} 场`);
+    parts.push(`共 ${total} 场`);
 
     res.json({
       ok: true,
       data: {
         new_count: newCount,
+        updated_count: updatedCount,
+        detail_synced: detailSynced,
         total,
-        message: `新增 ${newCount} 场会议，共 ${total} 场`,
+        message: parts.join("，"),
+        warnings: detailWarnings,
       },
     });
   } catch (e) {
     console.error("[POST /meetings/fetch]", e);
-    res.status(500).json({ ok: false, error: e.message });
+    const info = classifyError(e);
+    res.status(500).json({ ok: false, error: info.reason, hint: info.hint, kind: info.kind });
   }
 });
 
 // =====================================================
-// GET /api/meetings/:id/minutes — 获取 AI 智能纪要
+// GET /api/meetings/:id/detail — 拉取单场会议详情（参会人 + AI 纪要）
+//   ?force=1 强制刷新（忽略缓存，会消耗腾讯调用额度）
 // =====================================================
-router.get("/meetings/:id/minutes", async (req, res) => {
+router.get("/meetings/:id/detail", (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    if (isNaN(id)) {
-      return res.status(400).json({ ok: false, error: "Invalid meeting ID" });
-    }
+    if (isNaN(id)) return res.status(400).json({ ok: false, error: "无效的会议 ID" });
 
     const meeting = db.prepare("SELECT * FROM meetings WHERE id = ? AND owner_id = ?").get(id, req.userId);
-    if (!meeting) {
-      return res.status(404).json({ ok: false, error: "会议不存在" });
-    }
+    if (!meeting) return res.status(404).json({ ok: false, error: "会议不存在" });
 
-    // 优先返回缓存
-    const cached = db.prepare("SELECT * FROM smart_minutes WHERE meeting_id = ?").get(id);
-    if (cached) {
-      return res.json({ ok: true, data: cached, source: "cache" });
-    }
+    const force = req.query.force === "1" || req.query.force === "true";
+
+    const a = resolveAttendees(meeting, { force });
+    const mi = resolveMinutes(meeting, { force });
+
+    const fresh = db.prepare("SELECT * FROM meetings WHERE id = ?").get(id);
+    const warnings = [a.warning, mi.warning].filter(Boolean);
+
+    res.json({
+      ok: true,
+      data: {
+        meeting: fresh,
+        attendees: a.list,
+        attendee_count: a.count,
+        minutes: mi.minutes,
+        minutes_source: mi.source,
+        warnings,
+      },
+      message: warnings.length ? warnings[0].hint : undefined,
+    });
+  } catch (e) {
+    console.error("[GET /meetings/:id/detail]", e);
+    const info = classifyError(e);
+    res.status(500).json({ ok: false, error: info.reason, hint: info.hint, kind: info.kind });
+  }
+});
+
+// =====================================================
+// GET /api/meetings/:id/minutes — 仅获取 AI 纪要（兼容旧调用）
+// =====================================================
+router.get("/meetings/:id/minutes", (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (isNaN(id)) return res.status(400).json({ ok: false, error: "Invalid meeting ID" });
+
+    const meeting = db.prepare("SELECT * FROM meetings WHERE id = ? AND owner_id = ?").get(id, req.userId);
+    if (!meeting) return res.status(404).json({ ok: false, error: "会议不存在" });
 
     // 全时会议：纪要通过分享链接查看
     if (meeting.platform === "quanshi" && meeting.minutes_url) {
       return res.json({
         ok: true,
-        data: {
-          source: "link",
-          platform: "quanshi",
-          url: meeting.minutes_url,
-        },
+        data: { source: "link", platform: "quanshi", url: meeting.minutes_url },
         message: "全时会议纪要通过分享链接查看",
       });
     }
 
-    // 非腾讯会议或无 external_id → 无纪要
-    if (meeting.platform !== "tencent" || !meeting.external_id) {
+    const force = req.query.force === "1" || req.query.force === "true";
+    const { minutes, source, warning } = resolveMinutes(meeting, { force });
+
+    if (!minutes) {
       return res.json({
         ok: true,
         data: null,
-        message: "该会议非腾讯会议，暂无智能纪要",
+        message: warning ? `${warning.reason}：${warning.hint}` : "该会议暂无 AI 纪要",
+        warning,
       });
     }
 
-    // 获取录制文件列表（新 CLI：record search --meeting-id）
-    let records;
-    try {
-      records = getRecordList(meeting.external_id);
-    } catch (e) {
-      console.warn(`[minutes] getRecordList failed for meeting ${id}:`, e.message);
-      return res.json({
-        ok: true,
-        data: null,
-        message: `获取录制列表失败：${e.message}`,
-      });
-    }
-
-    if (!records || records.length === 0) {
-      return res.json({
-        ok: true,
-        data: null,
-        message: "该会议暂无录制，无法生成智能纪要",
-      });
-    }
-
-    // 优先取有智能纪要的录制文件，逐个尝试（最多 3 个），规避单个文件无观看权限
-    // ⚠️ 周期会议的 external_id 是周期级 ID，record search 会带回多个场次的录制，
-    // 需按开会日期过滤，避免把别的场次纪要错配到本场。
-    const meetDay = (meeting.start_time || "").slice(0, 10);
-    let pool = records.filter((r) => r.record_file_id);
-    if (meetDay) {
-      const sameDay = pool.filter((r) => (r.record_start_time || "").slice(0, 10) === meetDay);
-      if (sameDay.length > 0) pool = sameDay;
-    }
-    const candidates = pool
-      .sort((a, b) => Number(!!b.has_smart_minutes) - Number(!!a.has_smart_minutes))
-      .slice(0, 3);
-
-    let minutes = null;
-    let usedRecordFileId = null;
-    let permErr = null;
-    for (const rec of candidates) {
-      try {
-        minutes = getSmartMinutes(rec.record_file_id);
-        if (minutes && minutes.text) {
-          usedRecordFileId = rec.record_file_id;
-          break;
-        }
-      } catch (e) {
-        console.warn(
-          `[minutes] getSmartMinutes(${rec.record_file_id}) failed for meeting ${id}:`,
-          e.message
-        );
-        if (isPermissionError(e)) permErr = e;
-      }
-    }
-
-    if (!minutes || !minutes.text) {
-      // 兜底：走元宝纪要（minutes get），该通道不受录制文件观看权限限制
-      try {
-        minutes = getYuanbaoMinutes(meeting.external_id, {
-          subMeetingId: meeting.sub_meeting_id || undefined,
-        });
-        if (minutes && minutes.text) usedRecordFileId = null;
-      } catch (e) {
-        console.warn(`[minutes] getYuanbaoMinutes failed for meeting ${id}:`, e.message);
-        if (isQuotaError(e)) {
-          return res.json({
-            ok: true,
-            data: null,
-            message:
-              "腾讯会议 CLI 调用次数已达上限（免费 AI 服务额度用完）：需购买腾讯会议 AI 服务席位，或等待额度重置后再拉取",
-            quota_exceeded: true,
-          });
-        }
-      }
-    }
-
-    if (!minutes || !minutes.text) {
-      return res.json({
-        ok: true,
-        data: null,
-        message: permErr
-          ? "该会议录制文件的智能纪要需「观看权限」：请在腾讯会议中申请录制权限，或让主持人开放共享后再拉取"
-          : "该会议暂无 AI 智能纪要（可能录制未开启 AI 纪要，或已过期）",
-        permission_required: !!permErr,
-      });
-    }
-
-    const content = minutes.text;
-    const summary = minutes.summary || "";
-    const actionItems = minutes.todos || [];
-    const recordFileId = usedRecordFileId;
-
-    // 缓存入库
-    db.prepare(`
-      INSERT INTO smart_minutes
-        (meeting_id, record_file_id, content, summary, action_items_json, owner_id, fetched_at)
-      VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))
-      ON CONFLICT(meeting_id) DO UPDATE SET
-        record_file_id = excluded.record_file_id,
-        content = excluded.content,
-        summary = excluded.summary,
-        action_items_json = excluded.action_items_json,
-        owner_id = excluded.owner_id,
-        fetched_at = datetime('now','localtime')
-    `).run(id, recordFileId, content, summary, JSON.stringify(actionItems), req.userId);
-
-    const saved = db.prepare("SELECT * FROM smart_minutes WHERE meeting_id = ?").get(id);
-    res.json({ ok: true, data: saved, source: "fetched" });
+    res.json({ ok: true, data: minutes, source });
   } catch (e) {
     console.error("[GET /meetings/:id/minutes]", e);
-    res.status(500).json({ ok: false, error: e.message });
+    const info = classifyError(e);
+    res.status(500).json({ ok: false, error: info.reason, hint: info.hint, kind: info.kind });
   }
+});
+
+// =====================================================
+// GET /api/meetings/tencent/status — 腾讯会议通道自检（登录态 / 可拉取性）
+// =====================================================
+router.get("/meetings-tencent-status", (req, res) => {
+  const authed = checkAuth();
+  res.json({
+    ok: true,
+    data: {
+      logged_in: authed,
+      hint: authed ? "已登录，可执行拉取" : "未登录，请执行 tmeet auth login",
+    },
+  });
 });
 
 // =====================================================

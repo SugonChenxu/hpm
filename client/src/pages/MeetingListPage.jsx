@@ -44,6 +44,7 @@ export default function MeetingListPage() {
   const [meetings, setMeetings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [fetching, setFetching] = useState(false);
+  const [filling, setFilling] = useState(false);
   const [search, setSearch] = useState("");
   const [selectedMeeting, setSelectedMeeting] = useState(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -79,26 +80,65 @@ export default function MeetingListPage() {
     loadMeetings();
   }, [loadMeetings]);
 
-  // ===== 拉取腾讯会议 =====
+  // ===== 拉取腾讯会议（只拉列表：标题/时间/会议号，1 次调用） =====
   const handleFetch = async () => {
     setFetching(true);
     try {
-      const res = await api.meetings.fetch();
+      const res = await api.meetings.fetch({ days: 30 });
       setSnackbar({
         open: true,
-        message: res.data.message || `拉取完成：新增 ${res.data.new_count} 场，共 ${res.data.total} 场`,
+        message: res.data.message || `拉取完成：新增 ${res.data.new_count} 场`,
         severity: "success",
       });
       await loadMeetings();
     } catch (e) {
       setSnackbar({
         open: true,
-        message: `拉取失败: ${e.message}`,
-        severity: "error",
+        message: e.hint ? `${e.message}（${e.hint}）` : `拉取失败: ${e.message}`,
+        severity: e.kind === "quota" || e.kind === "auth" ? "warning" : "error",
       });
     } finally {
       setFetching(false);
     }
+  };
+
+  // ===== 补全详情：对缺纪要/参会人的会议逐个补拉（每场 2 次腾讯调用，单次最多 5 场） =====
+  const handleFillDetail = async () => {
+    const targets = meetings
+      .filter((m) => m.platform === "tencent" && (!m.has_minutes || !m.has_attendees))
+      .slice(0, 5);
+    if (targets.length === 0) {
+      setSnackbar({ open: true, message: "所有腾讯会议的纪要/参会人均已补全", severity: "info" });
+      return;
+    }
+
+    setFilling(true);
+    let ok = 0;
+    let lastWarn = null;
+    for (const m of targets) {
+      try {
+        const res = await api.meetings.getDetail(m.id, true);
+        if (res.data?.minutes || (res.data?.attendees || []).length) ok++;
+        const w = (res.data?.warnings || []).find((x) => x.kind === "quota");
+        if (w) {
+          lastWarn = w;
+          break; // 额度用尽，立即停止，避免继续无效调用
+        }
+      } catch (e) {
+        lastWarn = { reason: e.message, hint: e.hint || "" };
+        if (e.kind === "quota") break;
+      }
+    }
+    setFilling(false);
+    await loadMeetings();
+
+    setSnackbar({
+      open: true,
+      message: lastWarn
+        ? `已补全 ${ok} 场，其余未完成：${lastWarn.reason}${lastWarn.hint ? ` — ${lastWarn.hint}` : ""}`
+        : `已补全 ${ok} 场会议详情`,
+      severity: lastWarn ? "warning" : "success",
+    });
   };
 
   // ===== 点击行 → 打开 Drawer =====
@@ -140,6 +180,14 @@ export default function MeetingListPage() {
           新建会议
         </Button>
         <Button
+          variant="outlined"
+          onClick={handleFillDetail}
+          disabled={filling || fetching}
+          sx={{ mr: 1 }}
+        >
+          {filling ? "补全中..." : "补全纪要/参会人"}
+        </Button>
+        <Button
           variant="contained"
           startIcon={
             fetching ? (
@@ -149,9 +197,9 @@ export default function MeetingListPage() {
             )
           }
           onClick={handleFetch}
-          disabled={fetching}
+          disabled={fetching || filling}
         >
-          {fetching ? "拉取中..." : "🔄 拉取腾讯会议"}
+          {fetching ? "拉取中..." : "拉取腾讯会议"}
         </Button>
       </PageHeader>
 
@@ -207,6 +255,7 @@ export default function MeetingListPage() {
                 <TableCell sx={{ width: 80 }}>时长</TableCell>
                 <TableCell sx={{ width: 80 }}>参会人数</TableCell>
                 <TableCell sx={{ width: 130 }}>会议号</TableCell>
+                <TableCell sx={{ width: 150 }}>纪要 / 参会人</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
@@ -234,6 +283,28 @@ export default function MeetingListPage() {
                       <Typography variant="body2" color="text.secondary">
                         {m.meeting_code || "-"}
                       </Typography>
+                    </TableCell>
+                    <TableCell>
+                      {m.platform === "tencent" ? (
+                        <Stack direction="row" spacing={0.5}>
+                          <Chip
+                            size="small"
+                            label={m.has_minutes ? "纪要✔" : "无纪要"}
+                            color={m.has_minutes ? "success" : "default"}
+                            variant={m.has_minutes ? "filled" : "outlined"}
+                          />
+                          <Chip
+                            size="small"
+                            label={m.has_attendees ? "参会✔" : "无参会"}
+                            color={m.has_attendees ? "success" : "default"}
+                            variant={m.has_attendees ? "filled" : "outlined"}
+                          />
+                        </Stack>
+                      ) : (
+                        <Typography variant="caption" color="text.secondary">
+                          -
+                        </Typography>
+                      )}
                     </TableCell>
                   </TableRow>
                 );

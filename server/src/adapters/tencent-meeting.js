@@ -83,6 +83,61 @@ export function isQuotaError(err) {
 }
 
 /**
+ * 从 CLI 错误信息中解析腾讯业务错误码
+ * @param {Error|string} err
+ * @returns {string} 业务码（解析不到返回 ""）
+ */
+export function extractErrCode(err) {
+  const msg = typeof err === "string" ? err : (err && err.message) || "";
+  const m = msg.match(/error_code"?\s*[:=]\s*(\d+)/);
+  return m ? m[1] : "";
+}
+
+/**
+ * 把腾讯业务错误翻译成「人话」，供接口与前端直接展示
+ * @param {Error|string} err
+ * @returns {{code: string, reason: string, hint: string, kind: string}}
+ */
+export function classifyError(err) {
+  const msg = typeof err === "string" ? err : (err && err.message) || "";
+  const code = extractErrCode(err);
+
+  if (code === ERR_QUOTA || msg.includes("使用次数已达上限")) {
+    return {
+      code,
+      kind: "quota",
+      reason: "腾讯会议 CLI 调用次数已达上限",
+      hint: "该账号的腾讯会议 AI 服务（MCP/CLI）额度已用完。需购买 AI 服务席位，或更换有额度的账号重新执行 tmeet auth login，或等额度重置后再拉取。",
+    };
+  }
+  if (code === ERR_NO_PERMISSION || msg.includes("观看权限")) {
+    return {
+      code,
+      kind: "permission",
+      reason: "账号无该会议录制文件的观看权限",
+      hint: "请在腾讯会议中对相应录制申请观看权限，或请主持人开放共享后再拉取。",
+    };
+  }
+  if (code === "500294" || msg.includes("会议套餐不支持")) {
+    return {
+      code,
+      kind: "plan",
+      reason: "当前会议套餐不支持该功能",
+      hint: "需要升级腾讯会议专业版/企业版后才能使用该接口。",
+    };
+  }
+  if (msg.includes("Logged in") === false && /token|unauthor|401/i.test(msg)) {
+    return {
+      code,
+      kind: "auth",
+      reason: "腾讯会议登录凭证失效",
+      hint: "请重新执行 tmeet auth login 登录后再试。",
+    };
+  }
+  return { code, kind: "unknown", reason: "腾讯会议接口调用失败", hint: msg.slice(0, 300) };
+}
+
+/**
  * 检查 tmeet 登录状态
  * @returns {boolean}
  */
@@ -262,6 +317,49 @@ export function searchYuanbaoMinutes(opts = {}) {
     hasMore: data.has_more === true,
     nextPageToken: data.next_page_token || "",
   };
+}
+
+/**
+ * 获取参会人列表（report participants）
+ * @param {string} meetingId
+ * @param {object} [opts]
+ * @param {string} [opts.subMeetingId] - 周期会议实例 ID
+ * @param {string} [opts.start] - ISO 8601，精确到某场
+ * @param {string} [opts.end] - ISO 8601
+ * @returns {{list: Array<object>, total: number}} 归一化后的参会人
+ */
+export function getParticipants(meetingId, opts = {}) {
+  validateId(meetingId, "meetingId");
+  let extra = "";
+  if (opts.subMeetingId) {
+    validateId(opts.subMeetingId, "subMeetingId");
+    extra += ` --sub-meeting-id ${opts.subMeetingId}`;
+  }
+  if (opts.start) extra += ` --start "${opts.start}"`;
+  if (opts.end) extra += ` --end "${opts.end}"`;
+
+  const result = run(`report participants --meeting-id ${meetingId}${extra} --page-size 100`);
+  const data = result && result.data ? result.data : result;
+
+  const raw =
+    (Array.isArray(data.participants) && data.participants) ||
+    (Array.isArray(data.participant_list) && data.participant_list) ||
+    (Array.isArray(data.list) && data.list) ||
+    (Array.isArray(data.users) && data.users) ||
+    [];
+
+  // 字段名随接口版本略有差异，统一归一化
+  const list = raw.map((p) => ({
+    name:
+      p.user_name || p.nickname || p.userid || p.user_id || p.name || p.display_name || "未知",
+    join_time: p.join_time || p.joinTime || p.enter_time || "",
+    leave_time: p.left_time || p.leave_time || p.leaveTime || "",
+    role: p.role || p.user_role || "",
+    raw: p,
+  }));
+
+  console.log(`[tmeet] getParticipants(${meetingId}): ${list.length} participants`);
+  return { list, total: data.total_count || data.total || list.length, raw: data };
 }
 
 /**

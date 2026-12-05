@@ -20,6 +20,10 @@ async function request(url, options = {}) {
     // 透传业务标记（如价格查询令牌失效 needLogin），供页面区分处理
     err.status = res.status;
     if (json.needLogin) err.needLogin = true;
+    // 会议等模块会带 kind/hint 说明失败根因（quota/permission/auth...）
+    if (json.kind) err.kind = json.kind;
+    if (json.hint) err.hint = json.hint;
+    if (json.code) err.code = json.code;
     throw err;
   }
   return json;
@@ -111,8 +115,10 @@ export const api = {
   // 会议纪要
   meetings: {
     list: (params) => request(`/meetings?${new URLSearchParams(params)}`),
-    fetch: () => request("/meetings/fetch", { method: "POST" }),
-    getMinutes: (id) => request(`/meetings/${id}/minutes`),
+    fetch: (data) => request("/meetings/fetch", { method: "POST", body: JSON.stringify(data || {}) }),
+    getDetail: (id, force) => request(`/meetings/${id}/detail${force ? "?force=1" : ""}`),
+    getMinutes: (id, force) => request(`/meetings/${id}/minutes${force ? "?force=1" : ""}`),
+    tencentStatus: () => request("/meetings-tencent-status"),
     create: (data) => request("/meetings", { method: "POST", body: JSON.stringify(data) }),
     get: (id) => request(`/meetings/${id}`),
     update: (id, data) => request(`/meetings/${id}`, { method: "PUT", body: JSON.stringify(data) }),
@@ -213,6 +219,7 @@ export const api = {
     login: (data) => request("/plm/auth/login", { method: "POST", body: JSON.stringify(data) }),
     refresh: () => request("/plm/auth/refresh", { method: "POST", body: "{}" }),
     browserLogin: () => request("/plm/auth/browser", { method: "POST", body: "{}" }),
+    browserLog: () => request("/plm/auth/browser/log"),
     forgetPassword: () => request("/plm/auth/forget", { method: "POST", body: "{}" }),
     projects: () => request("/plm/projects"),
     link: (projectId) => request(`/plm/link?project_id=${projectId}`),
